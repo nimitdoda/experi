@@ -27,10 +27,11 @@ import requests
 from bs4 import BeautifulSoup
 import re
 from typing import List, Optional
+import time
 
 # --- Constants ---
 # URL for scraping Nifty 200 constituents
-SCREENER_URL = "https://www.screener.in/screens/866411/nifty-200-companies/"
+SCREENER_URL = "https://www.screener.in/screens/3174778/for-momentum/"
 # Number of pages to scrape on screener.in
 TOTAL_PAGES_TO_SCRAPE = 12
 # Number of top stocks to select
@@ -41,6 +42,9 @@ MONTHS_OF_DATA = 14
 MIN_TRADING_DAYS = 252 # Approx 1 year
 # Chunk size for downloading data from yfinance
 YFINANCE_CHUNK_SIZE = 50
+# Retry mechanism for yfinance downloads
+MAX_RETRIES = 3
+RETRY_DELAY = 5 # seconds
 
 
 def get_nifty200_stocks() -> List[str]:
@@ -99,14 +103,20 @@ def get_price_data(stocks: List[str], start_date: datetime, end_date: datetime) 
     for i in range(0, len(stocks), YFINANCE_CHUNK_SIZE):
         chunk = stocks[i:i + YFINANCE_CHUNK_SIZE]
         print(f"Downloading chunk {i//YFINANCE_CHUNK_SIZE + 1}/{num_chunks}...")
-        try:
-            # auto_adjust=True provides adjusted prices, making 'Close' the adjusted close.
-            data = yf.download(chunk, start=start_date, end=end_date, progress=False, auto_adjust=True)['Close']
-            if not data.empty:
-                 all_data_chunks.append(data)
-        except Exception as e:
-            print(f"An error occurred during chunk download: {e}")
-            continue
+        for attempt in range(MAX_RETRIES):
+            try:
+                # auto_adjust=True provides adjusted prices, making 'Close' the adjusted close.
+                data = yf.download(chunk, start=start_date, end=end_date, progress=False, auto_adjust=True)['Close']
+                if not data.empty:
+                    all_data_chunks.append(data)
+                break  # Success, exit retry loop
+            except Exception as e:
+                print(f"Warning: Chunk download failed on attempt {attempt + 1}/{MAX_RETRIES}. Error: {e}")
+                if attempt + 1 == MAX_RETRIES:
+                    print(f"Error: Skipping chunk after {MAX_RETRIES} failed attempts.")
+                else:
+                    print(f"Retrying in {RETRY_DELAY} seconds...")
+                    time.sleep(RETRY_DELAY)
 
     if not all_data_chunks:
         return pd.DataFrame()
@@ -159,9 +169,19 @@ def calculate_momentum_metrics(price_data: pd.DataFrame) -> Optional[pd.DataFram
     metrics_df['MR12'] = metrics_df['12M_Return'] / metrics_df['Annualized_Std']
     metrics_df['MR6'] = metrics_df['6M_Return'] / metrics_df['Annualized_Std']
 
+    # Step 5a: Identify and report stocks with null values before dropping them
+    null_metrics = metrics_df[metrics_df.isnull().any(axis=1)]
+    if not null_metrics.empty:
+        print(f"\nWarning: The following {len(null_metrics)} stocks have insufficient data and will be excluded:")
+        for stock in null_metrics.index:
+            # Identify the specific reason for exclusion
+            reasons = [col for col in null_metrics.columns if pd.isnull(null_metrics.loc[stock, col])]
+            print(f"- {stock}: Missing data for {', '.join(reasons)}")
+
     # Drop stocks with NaN values (insufficient data for a specific calculation)
     metrics_df.dropna(inplace=True)
     if metrics_df.empty:
+        print("\nError: No stocks remaining after filtering for data sufficiency.")
         return None
 
     # Step 6: Calculate Z-scores for each Momentum Ratio
