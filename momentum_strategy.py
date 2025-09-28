@@ -118,6 +118,30 @@ def get_price_data(stocks: List[str], start_date: datetime, end_date: datetime) 
     return full_df
 
 
+def get_benchmark_data(ticker: str, start_date: datetime, end_date: datetime) -> Optional[pd.Series]:
+    """
+    Downloads historical price data for a single benchmark ticker.
+
+    Args:
+        ticker: The benchmark ticker symbol (e.g., '^CNX200').
+        start_date: The start date for the historical data.
+        end_date: The end date for the historical data.
+
+    Returns:
+        A pandas Series with the adjusted close prices for the benchmark, or None.
+    """
+    print(f"Downloading benchmark data for {ticker}...")
+    try:
+        data = yf.download(ticker, start=start_date, end=end_date, auto_adjust=True, progress=False)['Close']
+        if data.empty:
+            print(f"Warning: No data found for benchmark {ticker}.")
+            return None
+        return data
+    except Exception as e:
+        print(f"Error downloading benchmark data for {ticker}: {e}")
+        return None
+
+
 def calculate_momentum_metrics(price_data: pd.DataFrame) -> Optional[pd.DataFrame]:
     """
     Calculates all momentum metrics based on the provided price data.
@@ -166,8 +190,11 @@ def calculate_momentum_metrics(price_data: pd.DataFrame) -> Optional[pd.DataFram
 
     # Step 6: Calculate Z-scores for each Momentum Ratio
     # Formula: [Value - Mean] / Std.Dev
-    metrics_df['MR12_ZScore'] = (metrics_df['MR12'] - metrics_df['MR12'].mean()) / metrics_df['MR12'].std()
-    metrics_df['MR6_ZScore'] = (metrics_df['MR6'] - metrics_df['MR6'].mean()) / metrics_df['MR6'].std()
+    mr12_std = metrics_df['MR12'].std()
+    mr6_std = metrics_df['MR6'].std()
+
+    metrics_df['MR12_ZScore'] = (metrics_df['MR12'] - metrics_df['MR12'].mean()) / mr12_std if mr12_std > 0 else 0
+    metrics_df['MR6_ZScore'] = (metrics_df['MR6'] - metrics_df['MR6'].mean()) / mr6_std if mr6_std > 0 else 0
 
     # Step 7: Calculate the Weighted Average Z-score
     # Formula: 50% * (12M Z-score) + 50% * (6M Z-score)
@@ -184,11 +211,139 @@ def calculate_momentum_metrics(price_data: pd.DataFrame) -> Optional[pd.DataFram
     return metrics_df
 
 
+def calculate_performance_metrics(monthly_returns: pd.Series, years: int, risk_free_rate: float = 0.0) -> dict:
+    """
+    Calculates key performance metrics from a series of monthly returns.
+
+    Args:
+        monthly_returns: A pandas Series of monthly returns.
+        years: The number of years in the backtest period.
+        risk_free_rate: The annual risk-free rate for Sharpe Ratio calculation.
+
+    Returns:
+        A dictionary containing the calculated performance metrics.
+    """
+    if monthly_returns.empty or years <= 0:
+        return {
+            "Total Return": 0, "CAGR": 0, "Annualized Volatility": 0,
+            "Sharpe Ratio": 0, "Max Drawdown": 0, "Calmar Ratio": 0
+        }
+
+    total_return = (1 + monthly_returns).prod() - 1
+    cagr = (1 + total_return) ** (1 / years) - 1
+    annualized_volatility = monthly_returns.std() * np.sqrt(12)
+
+    # If monthly_returns was a DataFrame, the results will be Series. Extract the scalar value.
+    if isinstance(total_return, pd.Series): total_return = total_return.item()
+    if isinstance(cagr, pd.Series): cagr = cagr.item()
+    if isinstance(annualized_volatility, pd.Series): annualized_volatility = annualized_volatility.item()
+
+    sharpe_ratio = (cagr - risk_free_rate) / annualized_volatility if annualized_volatility > 0 else 0
+
+    cumulative_returns = (1 + monthly_returns).cumprod()
+    peak = cumulative_returns.expanding(min_periods=1).max()
+    drawdown = (cumulative_returns / peak) - 1
+    max_drawdown = drawdown.min()
+    if isinstance(max_drawdown, pd.Series): max_drawdown = max_drawdown.item()
+
+    calmar_ratio = cagr / abs(max_drawdown) if max_drawdown < 0 else 0
+
+    return {
+        "Total Return": total_return,
+        "CAGR": cagr,
+        "Annualized Volatility": annualized_volatility,
+        "Sharpe Ratio": sharpe_ratio,
+        "Max Drawdown": max_drawdown,
+        "Calmar Ratio": calmar_ratio,
+    }
+
+
+def run_backtest(all_price_data: pd.DataFrame, benchmark_data: pd.Series, years: int):
+    """
+    Runs a backtest for the momentum strategy over a specified period.
+
+    Args:
+        all_price_data: DataFrame with historical prices for all stocks.
+        benchmark_data: Series with historical prices for the benchmark.
+        years: The duration of the backtest in years.
+    """
+    print(f"\n--- Running {years}-Year Backtest ---")
+
+    backtest_end_date = all_price_data.index.max()
+    backtest_start_date = backtest_end_date - pd.DateOffset(years=years)
+
+    price_data_backtest = all_price_data[backtest_start_date:backtest_end_date]
+    benchmark_data_backtest = benchmark_data[backtest_start_date:backtest_end_date]
+
+    if price_data_backtest.empty or benchmark_data_backtest.empty:
+        print(f"Error: Not enough historical data to run a {years}-year backtest.")
+        return
+
+    rebalancing_dates = price_data_backtest.resample('ME').last().index
+    portfolio_returns = {}
+
+    for i in range(len(rebalancing_dates) - 1):
+        rebal_date = rebalancing_dates[i]
+        next_rebal_date = rebalancing_dates[i+1]
+
+        lookback_start = rebal_date - pd.DateOffset(months=MONTHS_OF_DATA)
+        lookback_data = all_price_data[lookback_start:rebal_date]
+
+        if lookback_data.shape[0] < MIN_TRADING_DAYS:
+            continue
+
+        momentum_scores = calculate_momentum_metrics(lookback_data)
+        if momentum_scores is None or momentum_scores.empty:
+            continue
+
+        top_stocks = momentum_scores.sort_values(by='Normalized_Score', ascending=False).head(TOP_N_STOCKS)
+        selected_tickers = top_stocks.index.tolist()
+
+        holding_period_data = price_data_backtest.loc[rebal_date:next_rebal_date, selected_tickers].dropna(axis=1, how='any')
+        if holding_period_data.shape[1] == 0:
+            continue
+
+        start_prices = holding_period_data.iloc[0]
+        end_prices = holding_period_data.iloc[-1]
+
+        monthly_stock_returns = (end_prices / start_prices) - 1
+        monthly_portfolio_return = monthly_stock_returns.mean()
+
+        if not np.isnan(monthly_portfolio_return):
+            portfolio_returns[next_rebal_date] = monthly_portfolio_return
+
+    if not portfolio_returns:
+        print("Could not generate any valid trades during the backtest period.")
+        return
+
+    portfolio_monthly_returns = pd.Series(portfolio_returns)
+    benchmark_monthly_prices = benchmark_data_backtest.resample('ME').last()
+    benchmark_monthly_returns = benchmark_monthly_prices.pct_change().dropna()
+    benchmark_monthly_returns = benchmark_monthly_returns[benchmark_monthly_returns.index.isin(portfolio_monthly_returns.index)]
+
+    strategy_metrics = calculate_performance_metrics(portfolio_monthly_returns, years)
+    benchmark_metrics = calculate_performance_metrics(benchmark_monthly_returns, years)
+
+    results_df = pd.DataFrame({'Strategy': strategy_metrics, 'Benchmark': benchmark_metrics})
+
+    # Format the output for better readability
+    formatted_df = results_df.copy()
+    for col in formatted_df.columns:
+        formatted_df.loc['Total Return', col] = f"{results_df.loc['Total Return', col]:.2%}"
+        formatted_df.loc['CAGR', col] = f"{results_df.loc['CAGR', col]:.2%}"
+        formatted_df.loc['Annualized Volatility', col] = f"{results_df.loc['Annualized Volatility', col]:.2%}"
+        formatted_df.loc['Sharpe Ratio', col] = f"{results_df.loc['Sharpe Ratio', col]:.2f}"
+        formatted_df.loc['Max Drawdown', col] = f"{results_df.loc['Max Drawdown', col]:.2%}"
+        formatted_df.loc['Calmar Ratio', col] = f"{results_df.loc['Calmar Ratio', col]:.2f}"
+
+    print(formatted_df)
+
+
 def main():
     """
-    Main function to execute the Nifty 200 momentum strategy.
+    Main function to execute the Nifty 200 momentum strategy and run backtests.
     """
-    print("--- Running Nifty 200 Momentum Strategy ---")
+    print("--- Starting Momentum Strategy Backtesting ---")
 
     # 1. Get stock list
     nifty200_stocks = get_nifty200_stocks()
@@ -197,30 +352,25 @@ def main():
         return
     print(f"Successfully scraped {len(nifty200_stocks)} potential tickers.")
 
-    # 2. Get price data
+    # 2. Define data download period (longest backtest + lookback)
+    total_years_of_data = 10 + (MONTHS_OF_DATA / 12)
     end_date = datetime.now()
-    start_date = end_date - timedelta(days=MONTHS_OF_DATA * 30)
-    price_data = get_price_data(nifty200_stocks, start_date, end_date)
+    start_date = end_date - timedelta(days=int(total_years_of_data * 365.25))
 
-    if price_data.empty:
-        print("No price data downloaded. Exiting.")
+    # 3. Get all required price data
+    all_price_data = get_price_data(nifty200_stocks, start_date, end_date)
+    benchmark_data = get_benchmark_data('^CNX200', start_date, end_date)
+
+    if all_price_data.empty or benchmark_data is None:
+        print("Failed to download necessary price data for backtesting. Exiting.")
         return
-    print(f"Successfully downloaded price data for {price_data.shape[1]} stocks.")
+    print(f"Successfully downloaded data for {all_price_data.shape[1]} stocks and the Nifty 200 benchmark.")
 
-    # 3. Calculate momentum metrics
-    momentum_scores = calculate_momentum_metrics(price_data)
+    # 4. Run backtests for different periods
+    for years in [1, 3, 5, 10]:
+        run_backtest(all_price_data, benchmark_data, years)
 
-    if momentum_scores is None or momentum_scores.empty:
-        print("Could not calculate momentum scores due to data issues. Exiting.")
-        return
-    print(f"Calculated momentum metrics for {len(momentum_scores)} eligible stocks.")
-
-    # 4. Select and display top stocks
-    top_stocks = momentum_scores.sort_values(by='Normalized_Score', ascending=False).head(TOP_N_STOCKS)
-
-    print(f"\n--- Top {TOP_N_STOCKS} Momentum Stocks ---")
-    print(top_stocks)
-    print("\n--- Strategy Execution Complete ---")
+    print("\n--- Backtesting Complete ---")
 
 
 if __name__ == "__main__":
