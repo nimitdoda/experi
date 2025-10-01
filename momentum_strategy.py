@@ -106,7 +106,7 @@ def get_price_data(stocks: List[str], start_date: datetime, end_date: datetime) 
         for attempt in range(MAX_RETRIES):
             try:
                 # auto_adjust=True provides adjusted prices, making 'Close' the adjusted close.
-                data = yf.download(chunk, start=start_date, end=end_date, progress=False, auto_adjust=True)['Close']
+                data = yf.download(chunk, start=start_date, end=end_date, progress=False, auto_adjust=True, timeout=30)['Close']
                 if not data.empty:
                     all_data_chunks.append(data)
                 break  # Success, exit retry loop
